@@ -1,8 +1,13 @@
 // LOCAL DEMO ONLY. Maps HTTP to the same Lambda router; identity comes from an x-demo-user header (no real auth).
 import http from 'node:http';
+import { loadLocalEnv } from './env.js';
+import { seedDatabase } from './seed.js';
 import { route, makeDb } from '../src/handler.js';
+
+loadLocalEnv();
 if (process.env.DEMO_MODE !== '1' || process.env.NODE_ENV === 'production') { console.error('Refusing to start: demo server requires DEMO_MODE=1 and must never run in production.'); process.exit(1); }
-const ROUTES = ['POST /reservations', 'POST /tasks/{id}/claim', 'POST /tasks/{id}/pickup', 'POST /tasks/{id}/deliver', 'GET /tasks/{id}/qr', 'POST /requests', 'GET /recommendations',
+if (process.env.AUTO_SEED === '1') await seedDatabase({ createTables: true, onlyIfEmpty: true });
+const ROUTES = ['POST /reservations', 'POST /tasks/{id}/claim', 'POST /tasks/{id}/pickup', 'POST /tasks/{id}/deliver', 'POST /tasks/{id}/cancel', 'POST /tasks/{id}/reroute', 'GET /tasks/{id}/qr', 'POST /requests', 'GET /recommendations',
   'POST /donations', 'POST /inventory/{id}/adjust', 'PUT /requests/{id}', 'GET /tasks', 'GET /analytics', 'GET /requests', 'GET /inventory', 'GET /audit', 'POST /entities', 'GET /entities']
   .map(r => { const [m, p] = r.split(' '); return { m, p, re: new RegExp('^' + p.replace('{id}', '([^/]+)') + '$'), id: p.includes('{id}') }; });
 const db = makeDb(), secret = process.env.QR_SECRET ?? 'dev-only-secret';

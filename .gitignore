@@ -1,0 +1,39 @@
+# Environment & secrets (keep templates only)
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+!.env.example
+
+# Dependencies & build outputs
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.aws-sam/
+samconfig.toml
+.venv/
+__pycache__/
+*.pyc
+
+# Local AI tool configs & all non-README markdown files
+.cursor/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+ARCHITECTURE.md
+DEMO_SCRIPT.md
+PROJECT_CHECKLIST.md
+UPDATE_NOTES.md
+frontend/LOCAL_DEMO_AUTH.md
+*.md
+**/*.md
+!/README.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

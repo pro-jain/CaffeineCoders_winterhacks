@@ -2,11 +2,11 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { DonationBody, registerDonation, AdjustBody, adjustInventory, UpdateRequestBody, updateRequest, listOpenTasks, listRequests, listInventory, listMyTasks, auditFor, EntityBody, putEntity, listEntities, analytics } from './ops.js';
+import { DonationBody, registerDonation, AdjustBody, adjustInventory, UpdateRequestBody, updateRequest, listOpenTasks, listActiveTasks, listRequests, listInventory, listMyTasks, auditFor, EntityBody, putEntity, listEntities, analytics } from './ops.js';
 import { notify } from './notify.js';
 import { getQrSecret } from './secret.js';
 import { RequestBody, createRequest, getRecommendations } from './requests.js';
-import { Db, T, reserve, claim, scan, qrToken, Result } from './tasks.js';
+import { Db, T, reserve, claim, scan, qrToken, cancelDelivery, rerouteDelivery, Result } from './tasks.js';
 
 export const makeDb = () => DynamoDBDocumentClient.from(new DynamoDBClient({
   ...(process.env.DYNAMO_ENDPOINT ? { endpoint: process.env.DYNAMO_ENDPOINT } : {}) }));
@@ -20,8 +20,21 @@ interface Ev { httpMethod: string; resource: string; queryStringParameters?: Rec
 const ReserveBody = z.object({ deliveryId: z.string().uuid(), inventoryId: z.string().min(1), qty: z.number().int().positive().max(100000),
   shelterId: z.string().min(1), centreId: z.string().min(1), requestId: z.string().uuid().optional() });
 const ScanBody = z.object({ token: z.string().min(10).max(200) });
+const CancelBody = z.object({ reason: z.string().max(200).optional() });
+const RerouteBody = z.object({ targetShelterId: z.string().min(1).max(100), targetRequestId: z.string().uuid().optional(), reason: z.string().max(200).optional() });
 
-const res = (status: number, body: object) => ({ statusCode: status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const res = (status: number, body: object) => ({
+  statusCode: status,
+  headers: {
+    'content-type': 'application/json',
+    ...(process.env.ALLOWED_ORIGIN ? {
+      'access-control-allow-origin': process.env.ALLOWED_ORIGIN,
+      'access-control-allow-headers': 'Content-Type,Authorization',
+      'access-control-allow-methods': 'GET,POST,PUT,OPTIONS',
+    } : {}),
+  },
+  body: JSON.stringify(body),
+});
 const fromResult = (r: Result<any>, okStatus = 200) => r.ok ? res(okStatus, r) :
   res(r.code === 'FORBIDDEN' ? 403 : r.code === 'CONFLICT' ? 409 : r.code === 'NOT_FOUND' ? 404 : 422, r);
 
@@ -36,6 +49,7 @@ export async function route(ev: Ev, db: Db, secret: string, now = Date.now()) {
   const allowed: Record<string, Role[]> = {
     'POST /reservations': ['NGO_ADMIN'], 'POST /tasks/{id}/claim': ['VOLUNTEER'],
     'POST /tasks/{id}/pickup': ['COLLECTION_CENTRE'], 'POST /tasks/{id}/deliver': ['SHELTER'], 'GET /tasks/{id}/qr': ['NGO_ADMIN', 'VOLUNTEER'],
+    'POST /tasks/{id}/cancel': ['NGO_ADMIN'], 'POST /tasks/{id}/reroute': ['NGO_ADMIN'],
     'POST /requests': ['SHELTER', 'NGO_ADMIN'], 'GET /recommendations': ['NGO_ADMIN'],
     'POST /donations': ['COLLECTION_CENTRE', 'NGO_ADMIN'], 'POST /inventory/{id}/adjust': ['COLLECTION_CENTRE', 'NGO_ADMIN'],
     'PUT /requests/{id}': ['SHELTER', 'NGO_ADMIN'], 'GET /tasks': ['VOLUNTEER', 'NGO_ADMIN'], 'GET /analytics': ['NGO_ADMIN'], 'GET /requests': ['NGO_ADMIN', 'SHELTER'], 'GET /inventory': ['NGO_ADMIN', 'COLLECTION_CENTRE'], 'GET /audit': ['NGO_ADMIN'],
@@ -65,7 +79,12 @@ export async function route(ev: Ev, db: Db, secret: string, now = Date.now()) {
     const r = await updateRequest(db, id, p.data, role === 'SHELTER' ? entity : undefined);
     if (r.ok) await audit(db, id, sub, 'REQUEST_UPDATED', p.data); return fromResult(r);
   }
-  if (key === 'GET /tasks') return res(200, { ok: true, tasks: ev.queryStringParameters?.mine ? await listMyTasks(db, sub) : await listOpenTasks(db, now) });
+  if (key === 'GET /tasks') {
+    const tasks = ev.queryStringParameters?.all === '1' && role === 'NGO_ADMIN'
+      ? await listActiveTasks(db)
+      : ev.queryStringParameters?.mine ? await listMyTasks(db, sub) : await listOpenTasks(db, now);
+    return res(200, { ok: true, tasks });
+  }
   if (key === 'GET /requests') return res(200, { ok: true, requests: await listRequests(db, role === 'SHELTER' ? entity : undefined) });
   if (key === 'GET /inventory') return res(200, { ok: true, items: await listInventory(db, role === 'COLLECTION_CENTRE' ? entity : undefined) });
   if (key === 'GET /audit') { const e = ev.queryStringParameters?.entityId; if (!e) return res(400, { ok: false, code: 'VALIDATION', message: 'entityId required' }); return res(200, { ok: true, events: await auditFor(db, e) }); }
@@ -112,8 +131,38 @@ export async function route(ev: Ev, db: Db, secret: string, now = Date.now()) {
     if (role === 'VOLUNTEER' && Item.volunteerId !== sub) return res(403, { ok: false, code: 'FORBIDDEN', message: 'Not your task' });
     return res(200, { ok: true, token: qrToken(secret, id, now + 86_400_000), expiresInMs: 86_400_000 });
   }
+  if (key === 'POST /tasks/{id}/cancel') {
+    const p = CancelBody.safeParse(body); if (!p.success) return bad(p);
+    const r = await cancelDelivery(db, { deliveryId: id, status: Item.status, inventoryId: Item.inventoryId, qty: Item.qty, now, requestId: Item.requestId, reason: p.data.reason });
+    if (r.ok) await audit(db, id, sub, 'CANCELLED', { reason: p.data.reason, shelterId: Item.shelterId, qty: Item.qty });
+    return fromResult(r);
+  }
+  if (key === 'POST /tasks/{id}/reroute') {
+    const p = RerouteBody.safeParse(body); if (!p.success) return bad(p);
+    let targetRequest;
+    if (p.data.targetRequestId) {
+      const { Item: trq } = await db.send(new GetCommand({ TableName: T.req, Key: { pk: p.data.targetRequestId } }));
+      const { Item: iv } = await db.send(new GetCommand({ TableName: T.inv, Key: { pk: Item.inventoryId } }));
+      if (!trq || !iv || trq.status !== 'OPEN' || trq.shelterId !== p.data.targetShelterId || iv.category !== trq.category) {
+        return res(422, { ok: false, code: 'MISMATCH', message: 'Target request, shelter, and item category do not match' });
+      }
+      targetRequest = { id: p.data.targetRequestId, required: trq.required, available: trq.available, allocated: trq.allocated ?? 0 };
+    }
+    const r = await rerouteDelivery(db, {
+      deliveryId: id, status: Item.status, qty: Item.qty, now,
+      oldShelterId: Item.shelterId, oldRequestId: Item.requestId,
+      targetShelterId: p.data.targetShelterId, targetRequest, reason: p.data.reason,
+    });
+    if (r.ok) {
+      await audit(db, id, sub, 'REROUTED', { fromShelter: Item.shelterId, toShelter: p.data.targetShelterId, targetRequestId: p.data.targetRequestId, reason: p.data.reason });
+      await notify('Delivery rerouted mid-route', `Task ${id} (${Item.qty} items) rerouted from ${Item.shelterId} to ${p.data.targetShelterId}`);
+    }
+    return fromResult(r);
+  }
   const p = ScanBody.safeParse(body); if (!p.success) return res(400, { ok: false, code: 'VALIDATION', issues: p.error.issues });
   const kind = key.endsWith('pickup') ? 'PICKUP' : 'DELIVERY';
+  if (kind === 'PICKUP' && entity && Item.centreId !== entity) return res(403, { ok: false, code: 'FORBIDDEN', message: 'This pickup belongs to a different collection centre' });
+  if (kind === 'DELIVERY' && entity && Item.shelterId !== entity) return res(403, { ok: false, code: 'FORBIDDEN', message: 'This delivery is assigned to a different shelter (it may have been rerouted)' });
   const r = await scan(db, { kind, deliveryId: id, token: p.data.token, secret, role, inventoryId: Item.inventoryId, qty: Item.qty, now, requestId: Item.requestId });
   if (r.ok) await audit(db, id, sub, `${kind}_CONFIRMED`); return fromResult(r);
 }

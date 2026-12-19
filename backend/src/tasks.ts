@@ -117,3 +117,88 @@ export async function scan(db: Db, p: { kind: 'PICKUP' | 'DELIVERY'; deliveryId:
     throw e;
   }
 }
+
+/** Cancel an OPEN or CLAIMED delivery atomically and restore reserved stock + shelter allocation. */
+export async function cancelDelivery(db: Db, p: { deliveryId: string; status: string; inventoryId: string; qty: number; now: number; requestId?: string; reason?: string }): Promise<Result> {
+  if (p.status !== 'OPEN' && p.status !== 'CLAIMED') {
+    return fail('INVALID_STATE', p.status === 'PICKED_UP'
+      ? 'This bundle is already picked up. Reroute it to another shelter instead of cancelling.'
+      : `Cannot cancel a delivery in ${p.status} state.`);
+  }
+  try {
+    await db.send(new TransactWriteCommand({ TransactItems: [
+      { Update: { TableName: T.del, Key: { pk: p.deliveryId },
+        UpdateExpression: 'SET #s = :cancelled, cancelledAt = :t, cancelReason = :reason',
+        ConditionExpression: '#s = :from',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':cancelled': 'CANCELLED', ':from': p.status, ':t': p.now, ':reason': p.reason ?? 'Cancelled by coordinator' } } },
+      { Update: { TableName: T.inv, Key: { pk: p.inventoryId },
+        UpdateExpression: 'SET available = available + :q, reserved = reserved - :q',
+        ConditionExpression: 'reserved >= :q',
+        ExpressionAttributeValues: { ':q': p.qty } } },
+      ...(p.requestId ? [{ Update: { TableName: T.req, Key: { pk: p.requestId },
+        UpdateExpression: 'SET allocated = allocated - :q',
+        ConditionExpression: 'allocated >= :q',
+        ExpressionAttributeValues: { ':q': p.qty } } }] : []),
+    ] }));
+    return { ok: true };
+  } catch (e) {
+    if (isCondFail(e)) return fail('CONFLICT', 'Delivery status or stock changed while cancelling. Refresh and try again.');
+    throw e;
+  }
+}
+
+/** Reroute an OPEN, CLAIMED, or PICKED_UP (mid-route) delivery atomically to a new shelter / request. */
+export async function rerouteDelivery(db: Db, p: {
+  deliveryId: string; status: string; qty: number; now: number;
+  oldShelterId: string; oldRequestId?: string;
+  targetShelterId: string; targetRequest?: { id: string; required: number; available: number; allocated: number };
+  reason?: string;
+}): Promise<Result> {
+  if (!['OPEN', 'CLAIMED', 'PICKED_UP'].includes(p.status)) {
+    return fail('INVALID_STATE', `Cannot reroute a delivery in ${p.status} state.`);
+  }
+  if (p.targetShelterId === p.oldShelterId && (p.targetRequest?.id ?? undefined) === p.oldRequestId) {
+    return fail('VALIDATION', 'Delivery is already assigned to that shelter and request.');
+  }
+  const trq = p.targetRequest;
+  if (trq && p.qty > trq.required - trq.available - trq.allocated) {
+    return fail('OVER_ALLOCATION', 'Delivery quantity exceeds the target shelter request unmet need.');
+  }
+  const sameRequest = Boolean(p.oldRequestId && trq && p.oldRequestId === trq.id);
+  const delUpdateExpr = trq
+    ? 'SET shelterId = :ns, previousShelterId = :os, requestId = :nr, reroutedAt = :t, rerouteReason = :reason'
+    : 'SET shelterId = :ns, previousShelterId = :os, reroutedAt = :t, rerouteReason = :reason REMOVE requestId';
+  const delVals: Record<string, any> = {
+    ':st': p.status, ':os': p.oldShelterId, ':ns': p.targetShelterId,
+    ':t': p.now, ':reason': p.reason ?? 'Shelter need changed mid-route',
+    ...(trq ? { ':nr': trq.id } : {}),
+  };
+  const reqItems: any[] = [];
+  if (p.oldRequestId && !sameRequest) {
+    reqItems.push({ Update: { TableName: T.req, Key: { pk: p.oldRequestId },
+      UpdateExpression: 'SET allocated = allocated - :q',
+      ConditionExpression: 'allocated >= :q',
+      ExpressionAttributeValues: { ':q': p.qty } } });
+  }
+  if (trq && !sameRequest) {
+    reqItems.push({ Update: { TableName: T.req, Key: { pk: trq.id },
+      UpdateExpression: 'SET allocated = allocated + :q',
+      ConditionExpression: 'required = :r AND available = :a AND allocated = :al',
+      ExpressionAttributeValues: { ':q': p.qty, ':r': trq.required, ':a': trq.available, ':al': trq.allocated } } });
+  }
+  try {
+    await db.send(new TransactWriteCommand({ TransactItems: [
+      { Update: { TableName: T.del, Key: { pk: p.deliveryId },
+        UpdateExpression: delUpdateExpr,
+        ConditionExpression: '#s = :st AND shelterId = :os',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: delVals } },
+      ...reqItems,
+    ] }));
+    return { ok: true };
+  } catch (e) {
+    if (isCondFail(e)) return fail('CONFLICT', 'Delivery status or shelter allocation changed concurrently. Refresh and retry.');
+    throw e;
+  }
+}

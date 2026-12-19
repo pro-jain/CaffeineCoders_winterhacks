@@ -1,82 +1,212 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: WARMTH backend (not yet deployed or verified on AWS).
+Description: WARMTH serverless backend and CloudFront/S3 frontend stack.
+
 Parameters:
-  QrSecretParam: { Type: String, Default: /warmth/qr-secret, Description: SSM SecureString holding the QR signing secret (create it first) }
+  QrSecretParam:
+    Type: String
+    Default: /warmth/qr-secret
+    Description: SSM SecureString holding the QR signing secret (create it first)
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: Frontend origin allowed by CORS (e.g. https://main.<appId>.amplifyapp.com)
+
 Globals:
   Function:
     Runtime: nodejs24.x
     Timeout: 10
     MemorySize: 256
-    Environment: { Variables: { INVENTORY_TABLE: !Ref InventoryTable, DELIVERIES_TABLE: !Ref DeliveriesTable, ACTIVITY_TABLE: !Ref ActivityTable, REQUESTS_TABLE: !Ref RequestsTable, ENTITIES_TABLE: !Ref EntitiesTable, SNS_TOPIC_ARN: !Ref AlertsTopic, RESERVATION_TTL_MS: '900000' } }
+    Environment:
+      Variables:
+        INVENTORY_TABLE: !Ref InventoryTable
+        DELIVERIES_TABLE: !Ref DeliveriesTable
+        ACTIVITY_TABLE: !Ref ActivityTable
+        REQUESTS_TABLE: !Ref RequestsTable
+        ENTITIES_TABLE: !Ref EntitiesTable
+        SNS_TOPIC_ARN: !Ref AlertsTopic
+        RESERVATION_TTL_MS: '900000'
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
 Resources:
   InventoryTable:
     Type: AWS::DynamoDB::Table
     Properties:
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: pk, AttributeType: S},{AttributeName: category, AttributeType: S},{AttributeName: available, AttributeType: N}]
-      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: category, AttributeType: S }
+        - { AttributeName: available, AttributeType: N }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
       GlobalSecondaryIndexes:
-        - { IndexName: byCategory, KeySchema: [{AttributeName: category, KeyType: HASH},{AttributeName: available, KeyType: RANGE}], Projection: {ProjectionType: ALL} }
+        - IndexName: byCategory
+          KeySchema:
+            - { AttributeName: category, KeyType: HASH }
+            - { AttributeName: available, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
   EntitiesTable:
     Type: AWS::DynamoDB::Table
     Properties:
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: pk, AttributeType: S},{AttributeName: type, AttributeType: S},{AttributeName: name, AttributeType: S}]
-      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: type, AttributeType: S }
+        - { AttributeName: name, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
       GlobalSecondaryIndexes:
-        - { IndexName: byType, KeySchema: [{AttributeName: type, KeyType: HASH},{AttributeName: name, KeyType: RANGE}], Projection: {ProjectionType: ALL} }
+        - IndexName: byType
+          KeySchema:
+            - { AttributeName: type, KeyType: HASH }
+            - { AttributeName: name, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
   AlertsTopic:
     Type: AWS::SNS::Topic
+
   RequestsTable:
     Type: AWS::DynamoDB::Table
     Properties:
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: pk, AttributeType: S},{AttributeName: status, AttributeType: S},{AttributeName: urgencyRank, AttributeType: N}]
-      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: urgencyRank, AttributeType: N }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
       GlobalSecondaryIndexes:
-        - { IndexName: byStatus, KeySchema: [{AttributeName: status, KeyType: HASH},{AttributeName: urgencyRank, KeyType: RANGE}], Projection: {ProjectionType: ALL} }
+        - IndexName: byStatus
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: urgencyRank, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
   ActivityTable:
     Type: AWS::DynamoDB::Table
-    Properties: { BillingMode: PAY_PER_REQUEST, AttributeDefinitions: [{AttributeName: pk, AttributeType: S},{AttributeName: sk, AttributeType: S}], KeySchema: [{AttributeName: pk, KeyType: HASH},{AttributeName: sk, KeyType: RANGE}] }
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+
   DeliveriesTable:
     Type: AWS::DynamoDB::Table
     Properties:
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: pk, AttributeType: S},{AttributeName: status, AttributeType: S},{AttributeName: expiresAt, AttributeType: N}]
-      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: expiresAt, AttributeType: N }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
       GlobalSecondaryIndexes:
-        - { IndexName: byStatus, KeySchema: [{AttributeName: status, KeyType: HASH},{AttributeName: expiresAt, KeyType: RANGE}], Projection: {ProjectionType: ALL} }
+        - IndexName: byStatus
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: expiresAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
   UserPool:
     Type: AWS::Cognito::UserPool
-    Properties: { UserPoolName: warmth-users, UsernameAttributes: [email], AutoVerifiedAttributes: [email],
-      Schema: [{Name: role, AttributeDataType: String, Mutable: false, DeveloperOnlyAttribute: false}] }
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Schema:
+        - { Name: role, AttributeDataType: String, Mutable: false, DeveloperOnlyAttribute: false }
+        - { Name: entityId, AttributeDataType: String, Mutable: true, DeveloperOnlyAttribute: false }
+
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
-    Properties: { UserPoolId: !Ref UserPool, GenerateSecret: false, ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH] }
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      ReadAttributes:
+        - email
+        - custom:role
+        - custom:entityId
+      WriteAttributes:
+        - email
+
   Api:
     Type: AWS::Serverless::Api
     Properties:
       StageName: prod
-      Auth: { DefaultAuthorizer: Cognito, Authorizers: { Cognito: { UserPoolArn: !GetAtt UserPool.Arn } } }
+      Cors:
+        AllowMethods: "'GET,POST,PUT,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+      Auth:
+        DefaultAuthorizer: Cognito
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          Cognito:
+            UserPoolArn: !GetAtt UserPool.Arn
+
   ApiFn:
     Type: AWS::Serverless::Function
-    Metadata: { BuildMethod: esbuild, BuildProperties: { EntryPoints: [src/handler.ts], Format: esm, OutExtension: ['.js=.mjs'] } }
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints: [src/handler.ts]
+        Format: cjs
+        OutExtension: ['.js=.cjs']
     Properties:
       CodeUri: backend/
       Handler: handler.handler
-      Environment: { Variables: { QR_SECRET_PARAM: !Ref QrSecretParam } }   # secret is fetched from SSM at runtime, never placed in env
+      Environment:
+        Variables:
+          QR_SECRET_PARAM: !Ref QrSecretParam
       Policies:
         - Statement:
-            - { Effect: Allow, Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem], Resource: [!GetAtt InventoryTable.Arn, !GetAtt DeliveriesTable.Arn, !GetAtt ActivityTable.Arn, !GetAtt RequestsTable.Arn, !GetAtt EntitiesTable.Arn] }
-            - { Effect: Allow, Action: dynamodb:Query, Resource: [!Sub '${InventoryTable.Arn}/index/byCategory', !Sub '${RequestsTable.Arn}/index/byStatus', !Sub '${EntitiesTable.Arn}/index/byType', !Sub '${DeliveriesTable.Arn}/index/byStatus'] }
-            - { Effect: Allow, Action: sns:Publish, Resource: !Ref AlertsTopic }
-            - { Effect: Allow, Action: ssm:GetParameter, Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${QrSecretParam}' }
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem, dynamodb:ConditionCheckItem]
+              Resource:
+                - !GetAtt InventoryTable.Arn
+                - !GetAtt DeliveriesTable.Arn
+                - !GetAtt ActivityTable.Arn
+                - !GetAtt RequestsTable.Arn
+                - !GetAtt EntitiesTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource:
+                - !GetAtt ActivityTable.Arn
+                - !Sub '${InventoryTable.Arn}/index/byCategory'
+                - !Sub '${RequestsTable.Arn}/index/byStatus'
+                - !Sub '${EntitiesTable.Arn}/index/byType'
+                - !Sub '${DeliveriesTable.Arn}/index/byStatus'
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertsTopic
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${QrSecretParam}'
       Events:
         Reserve: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /reservations, Method: post } }
         Claim:   { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/claim', Method: post } }
         Pickup:  { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/pickup', Method: post } }
         Deliver: { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/deliver', Method: post } }
+        Cancel:  { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/cancel', Method: post } }
+        Reroute: { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/reroute', Method: post } }
         Requests: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /requests, Method: post } }
         Recs:    { Type: Api, Properties: { RestApiId: !Ref Api, Path: /recommendations, Method: get } }
         Donate:  { Type: Api, Properties: { RestApiId: !Ref Api, Path: /donations, Method: post } }
@@ -90,17 +220,49 @@ Resources:
         InvGet:  { Type: Api, Properties: { RestApiId: !Ref Api, Path: /inventory, Method: get } }
         Audit:   { Type: Api, Properties: { RestApiId: !Ref Api, Path: /audit, Method: get } }
         Qr:      { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/tasks/{id}/qr', Method: get } }
+
   SweeperFn:
     Type: AWS::Serverless::Function
-    Metadata: { BuildMethod: esbuild, BuildProperties: { EntryPoints: [src/sweeper.ts], Format: esm, OutExtension: ['.js=.mjs'] } }
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints: [src/sweeper.ts]
+        Format: cjs
+        OutExtension: ['.js=.cjs']
     Properties:
       CodeUri: backend/
       Handler: sweeper.handler
       Policies:
         - Statement:
-            - { Effect: Allow, Action: [dynamodb:GetItem, dynamodb:UpdateItem], Resource: [!GetAtt InventoryTable.Arn, !GetAtt DeliveriesTable.Arn] }
-            - { Effect: Allow, Action: dynamodb:Query, Resource: !Sub '${DeliveriesTable.Arn}/index/byStatus' }
-      Events: { Every5Min: { Type: Schedule, Properties: { Schedule: rate(5 minutes) } } }
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource:
+                - !GetAtt InventoryTable.Arn
+                - !GetAtt DeliveriesTable.Arn
+                - !GetAtt RequestsTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub '${DeliveriesTable.Arn}/index/byStatus'
+      Events:
+        Every5Min:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+
 Outputs:
-  ApiUrl: { Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod' }
-  UserPoolId: { Value: !Ref UserPool }
+  ApiUrl:
+    Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod'
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  InventoryTableName:
+    Value: !Ref InventoryTable
+  EntitiesTableName:
+    Value: !Ref EntitiesTable
+  RequestsTableName:
+    Value: !Ref RequestsTable
+  DeliveriesTableName:
+    Value: !Ref DeliveriesTable
+  ActivityTableName:
+    Value: !Ref ActivityTable

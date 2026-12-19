@@ -1,50 +1,145 @@
-# WARMTH — Intelligent Winter Relief Coordination Network
-Matches donated winter essentials to shelter needs, explains each suggestion, prevents double-allocation and double-claiming, and verifies
-pickup/delivery with signed expiring QR codes. Coordinators always make the final decision. **All bundled data is fictional demonstration data.**
+# WARMTH — Winter Relief Coordination Network
 
-## Honest status
-Verified locally: 18 unit tests, 10 integration tests (real AWS SDK against a DynamoDB-compatible emulator, *moto*, not real AWS), frontend type-check + production build,
-and a scripted end-to-end run through the demo API (reserve -> 2 simultaneous claims -> QR pickup -> QR delivery -> analytics).
-**Not verified:** anything on real AWS (never deployed), browser/mobile UI behaviour (no browser was available), camera QR scanning, weather call.
-**Not built:** Cognito sign-in in the UI (API-side authorizer is configured; UI runs in demo mode only), user/role management, SNS emergency alerts
-(emergency *page* exists), offline queue covers claims only, hash-chained audit, item-condition and volunteer-availability in matching.
+> Built for the **WeMakeDevs AWS Winter Hackathon** (**Blanket Run** track) using **AWS Amplify**, **AWS Lambda**, **Amazon DynamoDB**, **Amazon API Gateway**, **Amazon Cognito**, **Amazon EventBridge**, **AWS SSM Parameter Store**, and **Amazon SNS**.
 
-## Run locally (no AWS needed)
-```bash
-pip install "moto[server]"; moto_server -p 5001 &          # DynamoDB-compatible emulator
-cd backend && npm i
-export DYNAMO_ENDPOINT=http://127.0.0.1:5001 AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x AWS_REGION=us-east-1
-npm run seed -- --create-tables      # fictional Ahmedabad demo data
-npm run dev                          # demo API on :8787 (refuses to run without DEMO_MODE=1)
-cd ../frontend && cp .env.example .env && npm i && npm run dev   # open the printed URL, pick a demo account
+**Live Demo:** https://main.d6h1dt1569g2u.amplifyapp.com  
+*(All bundled shelter, collection centre, and inventory records are fictional demonstration data.)*
+
+---
+
+## What It Solves
+
+WARMTH helps volunteer groups turn donated blankets, jackets, and sweaters into verified shelter deliveries:
+
+- **Collection points** log incoming winter essentials and see live `available`, `reserved`, `pickedUp`, and `delivered` stock (atomic non-negative adjustments).
+- **Shelters** submit and update urgent supply requests with needed quantities, urgency tiers, and people supported.
+- **NGO coordinators** review explainable matches ranked by urgency and distance, reserve stock, monitor **Active deliveries** (`OPEN`, `CLAIMED`, `PICKED_UP`), cancel unpicked tasks, or reroute in-transit deliveries mid-route.
+- **Volunteers** claim open pickup tasks (with offline queue support), view assigned routes on the relief map, and present signed, expiring 24-hour QR codes verified at pickup and shelter arrival.
+
+---
+
+## Solving the Hard Part (Concurrency & Mid-Route Changes)
+
+1. **Two volunteers claim the same bundle simultaneously:**
+   - `POST /tasks/{id}/claim` executes a conditional DynamoDB `UpdateItem` (`#s = :open AND expiresAt >= :t`). Exactly one volunteer wins (`200 OK`); concurrent callers receive `409 CONFLICT`. Retries by the winning volunteer are idempotent.
+   - `POST /reservations` uses a single `TransactWriteItems` call to decrement `Inventory.available`, increment `Inventory.reserved`, create the delivery (`attribute_not_exists(pk)`), and increment `Requests.allocated` atomically.
+   - An **EventBridge** schedule (`rate(5 minutes)`) triggers `SweeperFn` to atomically expire unclaimed reservations after 15 minutes and restore stock.
+
+2. **A shelter's needs change mid-route:**
+   - `PUT /requests/{id}` enforces optimistic concurrency (`required = :r0 AND available = :a0 AND allocated = :al0`) and prevents reducing a shelter's need below quantities already allocated/in-transit.
+   - At QR pickup (`POST /tasks/{id}/pickup`), a transactional `ConditionCheck` re-validates the shelter's request state before releasing stock.
+   - `POST /tasks/{id}/cancel` atomically restores `Inventory.available` and `Requests.allocated` for `OPEN`/`CLAIMED` tasks (and blocks cancelling already-picked-up bundles).
+   - `POST /tasks/{id}/reroute` atomically redirects `OPEN`, `CLAIMED`, or `PICKED_UP` deliveries to a new shelter/request, moves `allocated` between requests, updates the volunteer's destination, and scopes QR delivery scans so the previous shelter receives `403 FORBIDDEN`.
+
+---
+
+## AWS Architecture
+
+```mermaid
+flowchart LR
+  User["Browser (React + Vite + Leaflet + QR)"] --> Amp["AWS Amplify Hosting (HTTPS)"]
+  User -->|"Cognito SRP Sign-In"| Cog["Amazon Cognito User Pool"]
+  User -->|"HTTPS + Cognito ID Token"| ApiGw["Amazon API Gateway (REST API)"]
+  ApiGw --> ApiFn["AWS Lambda: ApiFn (Node.js 24)"]
+  ApiFn --> Ddb["Amazon DynamoDB (5 PAY_PER_REQUEST tables)"]
+  ApiFn --> Ssm["AWS SSM Parameter Store (/warmth/qr-secret)"]
+  ApiFn --> Sns["Amazon SNS (AlertsTopic)"]
+  Eb["Amazon EventBridge (every 5 min)"] --> Sweep["AWS Lambda: SweeperFn"] --> Ddb
+  ApiFn & Sweep --> Cw["Amazon CloudWatch Logs"]
 ```
-Tests: `cd backend && npm test` (unit) · `npm run test:integration` (needs the emulator env above) · `cd frontend && npm run build`.
-For a stronger check, point `DYNAMO_ENDPOINT` at DynamoDB Local or a real test table.
 
-## Deploy to AWS (not yet done)
-1. `aws ssm put-parameter --name /warmth/qr-secret --type SecureString --value "$(openssl rand -hex 32)"`
-2. `cd backend && npm i && cd .. && sam build && sam deploy --guided` (all tables are on-demand; the stack uses no always-on paid resources). Review `template.yaml` first.
-3. Create users in the Cognito pool with attributes `custom:role` (NGO_ADMIN | COLLECTION_CENTRE | SHELTER | VOLUNTEER) and `custom:entityId` (centre/shelter ID). Note: `custom:` attributes need the `custom:` prefix and must be added to the app client's readable attributes so they appear in the ID token.
-4. Seed (optional demo data): run `npm run seed` with real AWS credentials and table env vars set; it writes only `demo:true` items.
-5. Frontend: connect the repo to Amplify Hosting (`frontend/amplify.yml`), set `VITE_API_URL` to the `ApiUrl` output. Cognito sign-in must be added to the UI before production use.
-6. Subscribe emails/SMS to the `AlertsTopic` SNS topic if you want task alerts.
+### DynamoDB Access Patterns (Zero Table Scans)
+- **`Inventory`** (`pk`; GSI `byCategory`: `category`, `available`)
+- **`Requests`** (`pk`; GSI `byStatus`: `status`, `urgencyRank`)
+- **`Deliveries`** (`pk`; GSI `byStatus`: `status`, `expiresAt`)
+- **`Entities`** (`pk`; GSI `byType`: `type`, `name`)
+- **`ActivityLogs`** (`pk`: entityId, `sk`: timestamp#uuid)
 
-## API (all routes require a Cognito JWT; role enforced in Lambda)
+---
+
+## Repository Structure
+
+```text
+├── template.yaml          # AWS SAM infrastructure (DynamoDB, Cognito, API Gateway, Lambdas, EventBridge, SNS)
+├── backend/
+│   ├── src/               # Lambda router, atomic DynamoDB transactions, matching engine, sweeper, SSM/SNS helpers
+│   ├── scripts/           # Local dev server, .env loader, idempotent demo seeder
+│   ├── test/              # Vitest unit & DynamoDB integration tests (21 unit tests)
+│   └── .env.example       # Local emulator environment template
+└── frontend/
+    ├── src/               # React + TypeScript UI, Cognito SRP client, Leaflet map, QR scanner/generator, i18n
+    ├── amplify.yml        # AWS Amplify Hosting build spec
+    └── .env.example       # Frontend environment template
+```
+
+---
+
+## Run Locally (No AWS Account Needed)
+
+1. **Start the local DynamoDB emulator** (Terminal 1):
+   ```bash
+   pip install "moto[server]"
+   python -m moto.server -p 5001
+   ```
+2. **Start the local API** (Terminal 2 — auto-creates tables & seeds sample data via `backend/.env`):
+   ```bash
+   cd backend
+   cp .env.example .env
+   npm install
+   npm run dev
+   ```
+3. **Start the frontend** (Terminal 3):
+   ```bash
+   cd frontend
+   cp .env.example .env   # set VITE_DEMO_MODE=1 for local role switcher
+   npm install
+   npm run dev
+   ```
+
+### Run Tests
+```bash
+cd backend && npm run typecheck && npm test
+cd frontend && npm run build
+```
+
+---
+
+## Deploy to AWS
+
+1. **Create the QR signing secret in SSM Parameter Store:**
+   ```bash
+   aws ssm put-parameter --name /warmth/qr-secret --type SecureString --value "$(openssl rand -hex 32)" --region <your-region>
+   ```
+2. **Build and deploy the backend with AWS SAM:**
+   ```bash
+   cd backend && npm ci && cd ..
+   sam build
+   sam deploy --stack-name warmth-app --region <your-region> --capabilities CAPABILITY_IAM --resolve-s3 --parameter-overrides AllowedOrigin=https://<your-frontend-domain>
+   ```
+3. **Configure Cognito users** in the deployed `UserPoolId` with attributes `custom:role` (`NGO_ADMIN` | `COLLECTION_CENTRE` | `SHELTER` | `VOLUNTEER`) and `custom:entityId` (for centre/shelter accounts).
+4. **Build and deploy the frontend** to **AWS Amplify Hosting** (`frontend/amplify.yml`), setting `VITE_API_URL`, `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_CLIENT_ID`, and `VITE_DEMO_MODE=0` from the `sam deploy` outputs.
+
+---
+
+## API Routes (Cognito JWT Authorizer + Role Checks)
+
 | Route | Roles | Purpose |
 |---|---|---|
-| POST /donations | centre*, admin | register bundle (idempotent by bundleId) |
-| GET /inventory · POST /inventory/{id}/adjust | centre*, admin | stock list / atomic adjust (never negative) |
-| POST /requests · PUT /requests/{id} · GET /requests | shelter*, admin | shelter needs (*scoped to own entity) |
-| GET /recommendations | admin | explainable matches |
-| POST /reservations | admin | accept a match: atomic stock + request allocation + task |
-| GET /tasks[?mine=1] · POST /tasks/{id}/claim | volunteer, admin | open tasks / atomic claim (409 on conflict) |
-| GET /tasks/{id}/qr | volunteer(own), admin | signed 24h QR token |
-| POST /tasks/{id}/pickup · /deliver | centre · shelter | verify QR; duplicates rejected |
-| GET /analytics · GET /audit?entityId= | admin | live impact / audit trail |
-| POST/GET /entities | admin / all | centres and shelters |
+| `POST /donations` | `COLLECTION_CENTRE`*, `NGO_ADMIN` | Register donation bundle (idempotent by `bundleId`) |
+| `GET /inventory` · `POST /inventory/{id}/adjust` | `COLLECTION_CENTRE`*, `NGO_ADMIN` | List stock / atomic non-negative adjustment |
+| `POST /requests` · `PUT /requests/{id}` · `GET /requests` | `SHELTER`*, `NGO_ADMIN` | Manage shelter requests with optimistic concurrency |
+| `GET /recommendations` | `NGO_ADMIN` | Explainable urgency & proximity matches |
+| `POST /reservations` | `NGO_ADMIN` | Atomic stock reservation + request allocation + task |
+| `GET /tasks[?mine=1 \| ?all=1]` · `POST /tasks/{id}/claim` | `VOLUNTEER`, `NGO_ADMIN` | List tasks / atomic claim (`409` on conflict) |
+| `POST /tasks/{id}/cancel` · `POST /tasks/{id}/reroute` | `NGO_ADMIN` | Cancel unpicked task or reroute mid-route atomically |
+| `GET /tasks/{id}/qr` | `VOLUNTEER` (own), `NGO_ADMIN` | Signed expiring 24h QR handoff token |
+| `POST /tasks/{id}/pickup` · `/deliver` | `COLLECTION_CENTRE`* · `SHELTER`* | Scoped one-time QR verification |
+| `GET /analytics` · `GET /audit?entityId=` | `NGO_ADMIN` | Live impact counts & append-only audit trail |
+| `POST /entities` · `GET /entities` | `NGO_ADMIN` / all | Collection centres and shelters |
 
-## Data model
-Inventory(pk; GSI byCategory) · Requests(pk; GSI byStatus) · Deliveries(pk; GSI byStatus by expiresAt) · Entities(pk; GSI byType) · ActivityLogs(pk entity, sk time). No scans. Details: `ARCHITECTURE.md`.
+*\*Scoped to the user's own `custom:entityId`.*
+
+---
 
 ## Attribution
-Built with AI assistance (Claude). Open source: React, Vite, Leaflet, OpenStreetMap tiles, Recharts, qrcode, Zod, AWS SDK v3, Vitest, moto (test emulator). Weather: Open-Meteo.
+Open source: React, Vite, Leaflet, OpenStreetMap tiles, Recharts, qrcode, jsQR, Zod, amazon-cognito-identity-js, AWS SDK v3, Vitest, moto. Weather signal: Open-Meteo.

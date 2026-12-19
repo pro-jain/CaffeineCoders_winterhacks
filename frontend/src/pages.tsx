@@ -23,7 +23,17 @@ function useLoad<T = any>(path: string | null) {
   return { ...st, reload: load };
 }
 const Status = ({ s, children }: { s: { loading: boolean; err?: string }; children: () => ReactNode }) =>
-  s.loading ? <p className="muted">{t('Loading…')}</p> : s.err ? <p className="err" role="alert">{s.err}</p> : <>{children()}</>;
+  s.loading ? (
+    <div className="skeleton-stack" aria-busy="true" aria-label={t('Loading…')}>
+      <div className="skeleton-grid">
+        <div className="skeleton-card" />
+        <div className="skeleton-card" />
+        <div className="skeleton-card" />
+        <div className="skeleton-card" />
+      </div>
+      <div className="skeleton-card wide" />
+    </div>
+  ) : s.err ? <p className="err" role="alert">{s.err}</p> : <>{children()}</>;
 const Empty = ({ children }: { children: ReactNode }) => <p className="empty">{children}</p>;
 const URG = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'], CATS = ['BLANKET', 'JACKET', 'SWEATER', 'OTHER'];
 
@@ -43,35 +53,40 @@ function Weather() {
 
 export function Overview() {
   const a = useLoad<any>('/analytics');
-  return <section><h2>{t('Overview')}</h2><Status s={a}>{() => { const d = a.data;
+  return <section><Status s={a}>{() => { const d = a.data;
     const chart = Object.entries(d.byCategory).map(([k, v]: any) => ({ category: k, Collected: v.collected, Available: v.available, Delivered: v.delivered }));
     const cards: [string, ReactNode, string?][] = [['Items collected', d.collectedItems], ['Available in stock', d.availableItems], ['Reserved, not yet claimed', d.allocated.reservedUnclaimed],
       ['In progress (claimed / picked up)', d.allocated.inProgress], ['Confirmed delivered', d.confirmed.items, 'ok'], ['Open requests', d.openRequests], ['Critical open requests', d.criticalOpenRequests, 'bad'],
       ['Unmet items', d.unmetItems], ['Avg request→delivery', d.avgRequestToDeliveryMs == null ? 'no data yet' : `${Math.round(d.avgRequestToDeliveryMs / 60000)} min`]];
     return <>
-      <p className="muted">Live data from DynamoDB. "Confirmed" means verified by the shelter's QR scan; other figures are in-progress or self-reported. This workspace is showing the current network records.</p>
-      <div className="grid">{cards.map(([k, v, c]) => <div className={`stat ${c ?? ''}`} key={k}><div className="n">{v}</div><div>{k}</div></div>)}</div>
+      <p className="muted">Live network counts. Confirmed figures reflect shelter QR verification; other figures are in progress or self-reported.</p>
+      <div className="grid">{cards.map(([k, v, c]) => <div className={`stat ${c ?? ''}`} key={k}><div className="n tnum">{v}</div><div>{k}</div></div>)}</div>
       <Weather />
       <div className="card"><h3>Fulfilment by item type</h3><div style={{ height: 260 }}><ResponsiveContainer><BarChart data={chart}><XAxis dataKey="category" /><YAxis allowDecimals={false} /><Tooltip /><Legend />
-        <Bar dataKey="Collected" fill="#9aa89a" /><Bar dataKey="Available" fill="#d98b3a" /><Bar dataKey="Delivered" fill="#2f7d4f" /></BarChart></ResponsiveContainer></div></div></>; }}</Status></section>;
+        <Bar dataKey="Collected" fill="#8db9f0" /><Bar dataKey="Available" fill="#f5b69e" /><Bar dataKey="Delivered" fill="#2c6e58" /></BarChart></ResponsiveContainer></div></div></>; }}</Status></section>;
 }
 
 export function Recs() {
-  const r = useLoad<any>('/recommendations'); const [hidden, setHidden] = useState<string[]>([]); const [qty, setQty] = useState<Record<string, number>>({});
+  const r = useLoad<any>('/recommendations'); const [hidden, setHidden] = useState<string[]>([]); const [qty, setQty] = useState<Record<string, number>>({}); const [busyId, setBusyId] = useState<string | null>(null);
   const key = (x: any) => x.needId + x.stockId;
-  return <section><h2>{t('Matches')}</h2><p className="muted">Suggestions help coordinators decide. The score is a logistics aid built from the factors shown, never a judgement of who deserves help. You can change the quantity, accept, or reject.</p>
+  const accept = async (x: any) => {
+    const k = key(x); setBusyId(k);
+    try { await act('POST', '/reservations', { deliveryId: crypto.randomUUID(), inventoryId: x.stockId, qty: Math.min(x.quantity, Math.max(1, qty[k] ?? x.quantity)), shelterId: x.shelterId, centreId: x.centreId, requestId: x.needId }, 'Delivery task created for volunteers', r.reload); }
+    finally { setBusyId(null); }
+  };
+  return <section><p className="muted">Suggestions help coordinators decide. Adjust the quantity, accept to reserve stock, or dismiss.</p>
     <Status s={r}>{() => { const list = (r.data.recommendations as any[]).filter(x => !hidden.includes(key(x)));
-      return list.length === 0 ? <Empty>No open matches. Either all needs are covered or no suitable stock exists.</Empty> : <>{list.map(x => <div className="card" key={key(x)}>
-        <b>{x.category}</b> · {x.shelterId} ← {x.centreId} <span className="pill">score {x.score}</span>{x.distanceKm != null && <span className="pill">{x.distanceKm} km</span>}
-        <p>{x.explanation}</p><small className="muted">urgency {x.factors.urgency} · unmet {Math.round(x.factors.unmet * 100)}% · feasibility {x.factors.feasibility}</small>
-        <div className="row"><label>Qty <input type="number" min={1} max={x.quantity} value={qty[key(x)] ?? x.quantity} onChange={e => setQty({ ...qty, [key(x)]: Number(e.target.value) })} /></label>
-          <button onClick={() => act('POST', '/reservations', { deliveryId: crypto.randomUUID(), inventoryId: x.stockId, qty: Math.min(x.quantity, Math.max(1, qty[key(x)] ?? x.quantity)), shelterId: x.shelterId, centreId: x.centreId, requestId: x.needId }, 'Delivery task created for volunteers', r.reload)}>{t('Accept')}</button>
-          <button className="ghost" onClick={() => setHidden([...hidden, key(x)])}>{t('Reject')}</button></div></div>)}</>; }}</Status></section>;
+      return list.length === 0 ? <Empty>No open matches. Either all needs are covered or no suitable stock exists.</Empty> : <>{list.map(x => { const k = key(x); const isBusy = busyId === k; return <div className="card" key={k}>
+        <b>{x.category}</b> · {x.shelterId} ← {x.centreId} <span className="pill mono tnum">score {x.score}</span>{x.distanceKm != null && <span className="pill mono tnum">{x.distanceKm} km</span>}
+        <p>{x.explanation}</p><small className="muted tnum">urgency {x.factors.urgency} · unmet {Math.round(x.factors.unmet * 100)}% · feasibility {x.factors.feasibility}</small>
+        <div className="row"><label>Qty <input type="number" min={1} max={x.quantity} value={qty[k] ?? x.quantity} onChange={e => setQty({ ...qty, [k]: Number(e.target.value) })} /></label>
+          <button disabled={isBusy} onClick={() => accept(x)}>{isBusy && <span className="spinner" aria-hidden="true" />}{isBusy ? 'Reserving…' : t('Accept')}</button>
+          <button className="ghost" disabled={isBusy} onClick={() => setHidden([...hidden, k])}>{t('Reject')}</button></div></div>; })}</>; }}</Status></section>;
 }
 
 export function EmergencyPage() {
   const q = useLoad<any>('/requests'), r = useLoad<any>('/recommendations');
-  return <section><h2>{t('Emergency')}</h2><Status s={q}>{() => <Status s={r}>{() => {
+  return <section><Status s={q}>{() => <Status s={r}>{() => {
     const covered = new Map<string, number>(); for (const x of r.data.recommendations) covered.set(x.needId, (covered.get(x.needId) ?? 0) + x.quantity);
     const crit = (q.data.requests as any[]).filter(x => ['CRITICAL', 'HIGH'].includes(x.urgency)).sort((a, b) => b.urgencyRank - a.urgencyRank);
     return crit.length === 0 ? <Empty>No critical or high-urgency requests right now.</Empty> : <>{crit.map(x => { const unmet = x.required - x.available - (x.allocated ?? 0), cov = covered.get(x.id) ?? 0;
@@ -84,7 +99,7 @@ export function Requests({ user }: { user: User }) {
   const set = (k: string, v: any) => setF({ ...f, [k]: v });
   const submit = (e: React.FormEvent) => { e.preventDefault(); act('POST', '/requests', { requestId: crypto.randomUUID(), ...f, required: +f.required, available: +f.available, peopleSupported: +f.peopleSupported,
     lat: f.lat ? +f.lat : undefined, lng: f.lng ? +f.lng : undefined, requiredBy: f.requiredBy ? new Date(f.requiredBy).toISOString() : undefined }, 'Request submitted', q.reload); };
-  return <section><h2>{t('Requests')}</h2><p className="muted">Updates cannot reduce a shelter need below quantities already reserved or in transit. This protects deliveries that volunteers have claimed.</p>
+  return <section><p className="muted">Updates cannot reduce a shelter need below quantities already reserved or in transit. This protects deliveries that volunteers have claimed.</p>
     <form className="card" onSubmit={submit}><h3>New request</h3><div className="formgrid">
       {user.role === 'NGO_ADMIN' && <label>Shelter ID<input required value={f.shelterId} onChange={e => set('shelterId', e.target.value)} /></label>}
       <label>Item<select value={f.category} onChange={e => set('category', e.target.value)}>{CATS.map(c => <option key={c}>{c}</option>)}</select></label>
@@ -109,7 +124,7 @@ function ReqRow({ x, reload }: { x: any; reload: () => void }) {
 
 export function Inventory({ user }: { user: User }) {
   const q = useLoad<any>('/inventory'); const [f, setF] = useState<any>({ category: 'BLANKET', quantity: 10, condition: 'GOOD', centreId: user.entity ?? '', notes: '' }); const set = (k: string, v: any) => setF({ ...f, [k]: v });
-  return <section><h2>{t('Inventory')}</h2>
+  return <section>
     <form className="card" onSubmit={e => { e.preventDefault(); act('POST', '/donations', { bundleId: crypto.randomUUID(), ...f, quantity: +f.quantity, notes: f.notes || undefined, lat: f.lat ? +f.lat : undefined, lng: f.lng ? +f.lng : undefined }, 'Donation registered', q.reload); }}>
       <h3>{t('Register donation')}</h3><div className="formgrid">
         {user.role === 'NGO_ADMIN' && <label>Centre ID<input required value={f.centreId} onChange={e => set('centreId', e.target.value)} /></label>}
@@ -158,40 +173,116 @@ function Scanner({ onCode }: { onCode: (raw: string) => void }) {
     <p className="muted">Scan the delivery QR code with your camera, or upload a clear image of the code. The code is verified securely by the server; no manual code entry is needed.</p></div>;
 }
 export function ScanPage({ kind }: { kind: 'pickup' | 'deliver' }) {
-  return <section><h2>{kind === 'pickup' ? t('Confirm pickup') : t('Confirm delivery')}</h2>
-    <p className="muted">Ask the volunteer to show their delivery QR code, then scan it. The server checks the signature, expiry, your role and the delivery state; a code works only once.</p>
+  return <section>
+    <p className="muted">Ask the volunteer to show their delivery QR code, then scan it. Each code is verified once for signature, expiry, and handoff stage.</p>
     <Scanner onCode={raw => { let p: any; try { p = JSON.parse(raw); } catch { return toast('That is not a WARMTH QR code', true); } if (!p?.d || !p?.t) return toast('That is not a WARMTH QR code', true);
       act('POST', `/tasks/${p.d}/${kind}`, { token: p.t }, kind === 'pickup' ? 'Pickup confirmed' : 'Delivery confirmed'); }} /></section>;
 }
 
 export function Tasks() {
-  const q = useLoad<any>('/tasks'); const [pending, setPending] = useState(queueSize());
+  const q = useLoad<any>('/tasks'); const [pending, setPending] = useState(queueSize()); const [claimingId, setClaimingId] = useState<string | null>(null);
   const sync = async () => { const out = await flushQueue(); setPending(queueSize()); out.forEach(o => toast(`${o.id.slice(0, 8)}: ${o.msg}`, !o.ok)); q.reload(); };
   useEffect(() => { window.addEventListener('online', sync); return () => window.removeEventListener('online', sync); });   // eslint-disable-line react-hooks/exhaustive-deps
-  const claim = async (id: string) => { try { const r = await claimTask(id);
+  const claim = async (id: string) => { setClaimingId(id); try { const r = await claimTask(id);
     if (r.queued) { setPending(queueSize()); toast('Claim queued. It is not confirmed until the server accepts it after sync.'); }
-    else if (r.r.ok) { toast('Task claimed. Open "My deliveries" for the QR code.'); q.reload(); } else toast(r.r.data.message ?? 'Could not claim', true); } catch { toast('Unexpected error', true); } };
-  return <section><h2>{t('Open tasks')}</h2>
+    else if (r.r.ok) { toast('Task claimed. Open "My deliveries" for the QR code.'); q.reload(); } else toast(r.r.data.message ?? 'Could not claim', true); } catch { toast('Unexpected error', true); } finally { setClaimingId(null); } };
+  return <section>
     {pending > 0 && <div className="card warnbox">{pending} claim(s) waiting to sync. <button onClick={sync}>{t('Sync now')}</button></div>}
     <Status s={q}>{() => (q.data.tasks as any[]).length === 0 ? <Empty>No open tasks right now. Check back soon.</Empty> : <>{(q.data.tasks as any[]).map(x => <div className="card" key={x.taskId}>
-      <b>{x.qty} items</b><p>Pick up: {x.centreId}<br />Deliver to: {x.shelterId}<br /><small className="muted">Claim before {new Date(x.expiresAt).toLocaleTimeString()}</small></p>
-      <button className="big" onClick={() => claim(x.taskId)}>{t('Claim')}</button></div>)}</>}</Status></section>;
+      <b className="tnum">{x.qty} items</b><p>Pick up: {x.centreId}<br />Deliver to: {x.shelterId}<br /><small className="muted tnum">Claim before {new Date(x.expiresAt).toLocaleTimeString()}</small></p>
+      <button className="big" disabled={claimingId === x.taskId} onClick={() => claim(x.taskId)}>{claimingId === x.taskId && <span className="spinner" aria-hidden="true" />}{claimingId === x.taskId ? 'Claiming…' : t('Claim')}</button></div>)}</>}</Status></section>;
 }
 export function MyTasks() {
   const q = useLoad<any>('/tasks?mine=1');
-  return <section><h2>{t('My deliveries')}</h2><Status s={q}>{() => (q.data.tasks as any[]).length === 0 ? <Empty>You have no active deliveries.</Empty> : <>{(q.data.tasks as any[]).map(x => <div className="card" key={x.taskId}>
-    <b>{x.qty} items</b> <span className="pill">{x.status === 'CLAIMED' ? 'Go to pickup' : 'Out for delivery'}</span><p>Pick up: {x.centreId} → Deliver to: {x.shelterId}</p><QrCard id={x.taskId} /></div>)}</>}</Status></section>;
+  return <section><Status s={q}>{() => (q.data.tasks as any[]).length === 0 ? <Empty>You have no active deliveries.</Empty> : <>{(q.data.tasks as any[]).map(x => <div className="card" key={x.taskId}>
+    <b className="tnum">{x.qty} items</b> <span className="pill">{x.status === 'CLAIMED' ? 'Go to pickup' : 'Out for delivery'}</span>{x.reroutedAt && <span className="pill warn">Destination updated</span>}
+    <p>Pick up: {x.centreId} → Deliver to: <b>{x.shelterId}</b>{x.previousShelterId ? ` (was ${x.previousShelterId})` : ''}</p><QrCard id={x.taskId} /></div>)}</>}</Status></section>;
+}
+
+export function AdminDeliveries() {
+  const q = useLoad<any>('/tasks?all=1'), sh = useLoad<any>('/entities?type=SHELTER'), rq = useLoad<any>('/requests');
+  const [target, setTarget] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const reloadAll = () => { q.reload(); rq.reload(); };
+  const statusLabel: Record<string, [string, string]> = {
+    PICKED_UP: ['In transit (picked up)', 'warn'],
+    CLAIMED: ['Claimed by volunteer', ''],
+    OPEN: ['Awaiting volunteer', ''],
+  };
+  const cancel = async (tItem: any) => {
+    setBusy(`cancel-${tItem.taskId}`);
+    try { await act('POST', `/tasks/${tItem.taskId}/cancel`, { reason: 'Cancelled by coordinator' }, 'Delivery cancelled and stock restored', reloadAll); }
+    finally { setBusy(null); }
+  };
+  const reroute = async (tItem: any) => {
+    const val = target[tItem.taskId];
+    if (!val) return;
+    const [kind, id, shelterId] = val.split('|');
+    setBusy(`reroute-${tItem.taskId}`);
+    try {
+      const body = kind === 'REQ'
+        ? { targetShelterId: shelterId, targetRequestId: id, reason: 'Rerouted to urgent shelter need' }
+        : { targetShelterId: id, reason: 'Rerouted by coordinator' };
+      await act('POST', `/tasks/${tItem.taskId}/reroute`, body, `Delivery rerouted to ${body.targetShelterId}`, reloadAll);
+    } finally { setBusy(null); }
+  };
+  return <section>
+    <p className="muted">Track open, claimed, and in-transit deliveries. If a shelter&apos;s need changes mid-route, reroute the bundle to another shelter or cancel unpicked tasks to restore stock.</p>
+    <Status s={q}>{() => {
+      const list = (q.data.tasks as any[]) ?? [];
+      const shelters = (sh.data?.entities as any[]) ?? [];
+      const openReqs = (rq.data?.requests as any[]) ?? [];
+      return list.length === 0 ? <Empty>No active deliveries right now. Accept a match in Smart matching to create a pickup task.</Empty> : <>{list.map(x => {
+        const [label, cls] = statusLabel[x.status] ?? [x.status, ''];
+        const otherShelters = shelters.filter((s: any) => s.id !== x.shelterId);
+        const matchingReqs = openReqs.filter((r: any) => r.id !== x.requestId && (r.required - r.available - (r.allocated ?? 0)) >= x.qty);
+        const isCancelBusy = busy === `cancel-${x.taskId}`;
+        const isRerouteBusy = busy === `reroute-${x.taskId}`;
+        return <div className="card" key={x.taskId}>
+          <b className="tnum">{x.qty} items</b>
+          <span className={`pill ${cls}`}>{label}</span>
+          {x.reroutedAt && <span className="pill warn">Rerouted from {x.previousShelterId}</span>}
+          <p>From: <b>{x.centreId}</b> → To: <b>{x.shelterId}</b>{x.volunteerId ? ' · Volunteer assigned' : ' · Unclaimed'}</p>
+          <div className="row">
+            <label>Reroute destination
+              <select value={target[x.taskId] ?? ''} onChange={e => setTarget({ ...target, [x.taskId]: e.target.value })}>
+                <option value="">Select shelter or open request…</option>
+                {matchingReqs.map((r: any) => (
+                  <option key={r.id} value={`REQ|${r.id}|${r.shelterId}`}>
+                    {r.shelterId} — {r.category} ({r.urgency}, unmet {Math.max(0, r.required - r.available - (r.allocated ?? 0))})
+                  </option>
+                ))}
+                {otherShelters.map((s: any) => (
+                  <option key={s.id} value={`SHELTER|${s.id}|${s.id}`}>{s.name} ({s.id})</option>
+                ))}
+              </select>
+            </label>
+            <button disabled={!target[x.taskId] || isRerouteBusy} onClick={() => reroute(x)}>
+              {isRerouteBusy && <span className="spinner" aria-hidden="true" />}
+              {isRerouteBusy ? 'Rerouting…' : 'Reroute'}
+            </button>
+            {x.status !== 'PICKED_UP' && (
+              <button className="ghost" disabled={isCancelBusy} onClick={() => cancel(x)}>
+                {isCancelBusy && <span className="spinner" aria-hidden="true" />}
+                {isCancelBusy ? 'Cancelling…' : 'Cancel & restore stock'}
+              </button>
+            )}
+          </div>
+        </div>;
+      })}</>;
+    }}</Status>
+  </section>;
 }
 function QrCard({ id }: { id: string }) {
-  const [img, setImg] = useState('');
-  const show = async () => { try { const r = await api('GET', `/tasks/${id}/qr`); if (r.ok) setImg(await QRCode.toDataURL(JSON.stringify({ d: id, t: r.data.token }), { width: 280, margin: 2 })); else toast(r.data.message ?? 'Could not create QR', true); } catch { toast('You are offline. Open the QR while connected.', true); } };
-  return img ? <img src={img} alt="Delivery QR code" className="qr" /> : <button className="big" onClick={show}>{t('Show QR')}</button>;
+  const [img, setImg] = useState(''), [busy, setBusy] = useState(false);
+  const show = async () => { setBusy(true); try { const r = await api('GET', `/tasks/${id}/qr`); if (r.ok) setImg(await QRCode.toDataURL(JSON.stringify({ d: id, t: r.data.token }), { width: 280, margin: 2 })); else toast(r.data.message ?? 'Could not create QR', true); } catch { toast('You are offline. Open the QR while connected.', true); } finally { setBusy(false); } };
+  return img ? <img src={img} alt="Delivery QR code" className="qr" /> : <button className="big" disabled={busy} onClick={show}>{busy && <span className="spinner" aria-hidden="true" />}{busy ? 'Generating QR…' : t('Show QR')}</button>;
 }
 
 export function Audit() {
-  const [id, setId] = useState(''), [ev, setEv] = useState<any[] | null>(null);
-  const go = async () => { try { const r = await api('GET', `/audit?entityId=${encodeURIComponent(id)}`); if (r.ok) setEv(r.data.events); else toast(r.data.message ?? 'Failed', true); } catch { toast('Offline', true); } };
-  return <section><h2>{t('Audit')}</h2><div className="row"><input placeholder="Delivery, request or bundle ID" value={id} onChange={e => setId(e.target.value)} /><button onClick={go} disabled={!id}>Search</button></div>
+  const [id, setId] = useState(''), [ev, setEv] = useState<any[] | null>(null), [busy, setBusy] = useState(false);
+  const go = async () => { setBusy(true); try { const r = await api('GET', `/audit?entityId=${encodeURIComponent(id)}`); if (r.ok) setEv(r.data.events); else toast(r.data.message ?? 'Failed', true); } catch { toast('Offline', true); } finally { setBusy(false); } };
+  return <section><div className="row"><input placeholder="Delivery, request or bundle ID" value={id} onChange={e => setId(e.target.value)} /><button onClick={go} disabled={!id || busy}>{busy && <span className="spinner" aria-hidden="true" />}{busy ? 'Searching…' : 'Search'}</button></div>
     {ev && (ev.length === 0 ? <Empty>No events for that ID.</Empty> : ev.map(e => <div className="card" key={e.sk}><b>{e.action}</b> · {e.sk.split('#')[0]}<br /><small className="muted">by {e.actor}</small></div>))}</section>;
 }
 
@@ -214,7 +305,7 @@ export function MapPage({ admin }: { admin: boolean }) {
     return () => { map.remove(); };
   }, [ready]);   // eslint-disable-line react-hooks/exhaustive-deps
   const noCoord = all.filter(e => typeof e.lat !== 'number' || typeof e.lng !== 'number');
-  return <section><h2>{t('Map')}</h2><div className="legend"><span><i style={{ background: '#2f7d4f' }} /> Collection centre</span><span><i style={{ background: '#d98b3a' }} /> Shelter</span></div>
+  return <section><div className="legend"><span><i style={{ background: '#2c6e58' }} /> Collection centre</span><span><i style={{ background: '#c4512c' }} /> Shelter</span></div>
     {(c.err || s.err) && <p className="err">{c.err ?? s.err}</p>}
     <div ref={el} className="map" aria-label="Relief map" />
     {ready && all.length === 0 && <Empty>No locations registered yet.</Empty>}

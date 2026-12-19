@@ -17,10 +17,12 @@ export class FakeDb {
   }
   private apply(cur: Item = {}, expr: string, vals: any, names: any = {}) {
     const out = { ...cur };
-    expr.replace(/^SET /, '').split(',').forEach(p => {
+    const [setPart, remPart] = expr.split(/\s+REMOVE\s+/);
+    setPart.replace(/^SET /, '').split(',').forEach(p => {
       const [l, r] = p.split('=').map(s => s.trim()); const m = r.match(/^(\S+) ([+-]) (:\w+)$/);
       out[names[l] ?? l] = m ? (m[2] === '+' ? out[names[m[1]] ?? m[1]] + vals[m[3]] : out[names[m[1]] ?? m[1]] - vals[m[3]]) : vals[r];
     });
+    if (remPart) remPart.split(',').forEach(f => { delete out[names[f.trim()] ?? f.trim()]; });
     return out;
   }
   async send(cmd: any) {

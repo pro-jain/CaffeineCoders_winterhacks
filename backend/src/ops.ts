@@ -103,7 +103,19 @@ export async function listInventory(db: Db, centreScope?: string) {
 export async function listMyTasks(db: Db, volunteerId: string) {
   const out: any[] = [];
   for (const st of ['CLAIMED', 'PICKED_UP']) out.push(...await q(db, { TableName: T.del, IndexName: 'byStatus', Limit: 500, KeyConditionExpression: '#s = :s', ExpressionAttributeNames: { '#s': 'status' }, ExpressionAttributeValues: { ':s': st } }));
-  return out.filter(i => i.volunteerId === volunteerId).map(i => ({ taskId: i.pk, status: i.status, qty: i.qty, centreId: i.centreId, shelterId: i.shelterId }));
+  return out.filter(i => i.volunteerId === volunteerId).map(i => ({ taskId: i.pk, status: i.status, qty: i.qty, centreId: i.centreId, shelterId: i.shelterId, reroutedAt: i.reroutedAt, previousShelterId: i.previousShelterId }));
+}
+export async function listActiveTasks(db: Db) {
+  const out: any[] = [];
+  for (const st of ['PICKED_UP', 'CLAIMED', 'OPEN']) {
+    out.push(...await q(db, { TableName: T.del, IndexName: 'byStatus', Limit: 500, KeyConditionExpression: '#s = :s', ExpressionAttributeNames: { '#s': 'status' }, ExpressionAttributeValues: { ':s': st } }));
+  }
+  return out.map(i => ({
+    taskId: i.pk, status: i.status, inventoryId: i.inventoryId, centreId: i.centreId, shelterId: i.shelterId,
+    requestId: i.requestId, volunteerId: i.volunteerId, qty: i.qty, expiresAt: i.expiresAt,
+    createdAt: i.createdAt, claimedAt: i.claimedAt, pickedUpAt: i.pickedUpAt,
+    reroutedAt: i.reroutedAt, previousShelterId: i.previousShelterId,
+  }));
 }
 export async function auditFor(db: Db, entityId: string) {
   return q(db, { TableName: ACT, Limit: 100, ScanIndexForward: false, KeyConditionExpression: 'pk = :p', ExpressionAttributeValues: { ':p': entityId } });

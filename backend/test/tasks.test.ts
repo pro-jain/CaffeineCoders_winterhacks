@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { FakeDb } from './fakeDb';
-import { reserve, claim, expire, scan, qrToken, T } from '../src/tasks';
+import { reserve, claim, expire, scan, qrToken, cancelDelivery, rerouteDelivery, T } from '../src/tasks';
 let db: FakeDb; const NOW = 1_000_000, TTL = 60_000, SECRET = 'test-secret';
 const inv = () => db.get(T.inv, 'inv1')!;
 beforeEach(() => { db = new FakeDb(); db.seed(T.inv, { pk: 'inv1', available: 10, reserved: 0, pickedUp: 0, delivered: 0 }); });
@@ -80,5 +80,53 @@ describe('QR expiry', () => {
     const r = await scan(db, { kind: 'PICKUP', deliveryId: 'd1', token: qrToken(SECRET, 'd1', NOW + 2), secret: SECRET,
       role: 'COLLECTION_CENTRE', inventoryId: 'inv1', qty: 4, now: NOW + 100 });
     expect(r.ok).toBe(false); expect(!r.ok && r.code).toBe('INVALID_QR');
+  });
+});
+
+describe('mid-route cancel & reroute', () => {
+  it('cancels an OPEN or CLAIMED delivery atomically and restores stock & request allocation', async () => {
+    db.seed(T.req, { pk: 'req-a', required: 10, available: 0, allocated: 0 });
+    expect((await reserve(db, { deliveryId: 'd1', inventoryId: 'inv1', qty: 4, shelterId: 's1', centreId: 'c1', now: NOW, ttlMs: TTL,
+      request: { id: 'req-a', required: 10, available: 0, allocated: 0 } })).ok).toBe(true);
+    await claim(db, 'd1', 'v1', NOW + 1);
+    expect(inv()).toMatchObject({ available: 6, reserved: 4 });
+    expect(db.get(T.req, 'req-a')!.allocated).toBe(4);
+
+    const c = await cancelDelivery(db, { deliveryId: 'd1', status: 'CLAIMED', inventoryId: 'inv1', qty: 4, now: NOW + 2, requestId: 'req-a' });
+    expect(c.ok).toBe(true);
+    expect(inv()).toMatchObject({ available: 10, reserved: 0 });
+    expect(db.get(T.req, 'req-a')!.allocated).toBe(0);
+    expect(db.get(T.del, 'd1')!.status).toBe('CANCELLED');
+  });
+
+  it('refuses cancelling a PICKED_UP bundle and allows atomic mid-route reroute to another shelter', async () => {
+    db.seed(T.req, { pk: 'req-a', required: 10, available: 0, allocated: 0 });
+    db.seed(T.req, { pk: 'req-b', required: 10, available: 2, allocated: 0 });
+    await reserve(db, { deliveryId: 'd1', inventoryId: 'inv1', qty: 4, shelterId: 's1', centreId: 'c1', now: NOW, ttlMs: TTL,
+      request: { id: 'req-a', required: 10, available: 0, allocated: 0 } });
+    await claim(db, 'd1', 'v1', NOW + 1);
+    const tok = qrToken(SECRET, 'd1', NOW + 999_999);
+    expect((await scan(db, { kind: 'PICKUP', deliveryId: 'd1', token: tok, secret: SECRET, role: 'COLLECTION_CENTRE', inventoryId: 'inv1', qty: 4, now: NOW + 2, requestId: 'req-a' })).ok).toBe(true);
+
+    // Cannot cancel once physically picked up
+    const badCancel = await cancelDelivery(db, { deliveryId: 'd1', status: 'PICKED_UP', inventoryId: 'inv1', qty: 4, now: NOW + 3, requestId: 'req-a' });
+    expect(badCancel.ok).toBe(false);
+
+    // Reroute mid-route from s1/req-a -> s2/req-b
+    const rr = await rerouteDelivery(db, {
+      deliveryId: 'd1', status: 'PICKED_UP', qty: 4, now: NOW + 4,
+      oldShelterId: 's1', oldRequestId: 'req-a',
+      targetShelterId: 's2', targetRequest: { id: 'req-b', required: 10, available: 2, allocated: 0 },
+    });
+    expect(rr.ok).toBe(true);
+    expect(db.get(T.del, 'd1')).toMatchObject({ status: 'PICKED_UP', shelterId: 's2', previousShelterId: 's1', requestId: 'req-b' });
+    expect(db.get(T.req, 'req-a')!.allocated).toBe(0);
+    expect(db.get(T.req, 'req-b')!.allocated).toBe(4);
+    expect(inv()).toMatchObject({ available: 6, reserved: 0, pickedUp: 4, delivered: 0 });
+
+    // Delivery scan now credits req-b cleanly
+    expect((await scan(db, { kind: 'DELIVERY', deliveryId: 'd1', token: tok, secret: SECRET, role: 'SHELTER', inventoryId: 'inv1', qty: 4, now: NOW + 5, requestId: 'req-b' })).ok).toBe(true);
+    expect(db.get(T.req, 'req-b')).toMatchObject({ available: 6, allocated: 0 });
+    expect(inv()).toMatchObject({ available: 6, reserved: 0, pickedUp: 0, delivered: 4 });
   });
 });
